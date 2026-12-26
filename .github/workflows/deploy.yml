@@ -36,7 +36,7 @@ jobs:
       env:
         ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
       run: |
-        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }} ./nextjs-app
+        docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load -t $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }} ./nextjs-app
         echo "✅ Docker image built: $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
 
     - name: Push Docker image (commit SHA tag)
@@ -62,7 +62,7 @@ jobs:
       run: |
         aws lambda update-function-code \
           --function-name $LAMBDA_FUNCTION_NAME \
-          --image-uri $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
+          --image-uri $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }} --query LastUpdateStatus
         echo "✅ Lambda updated to image: $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
 
     - name: Resolve CloudFront distribution ID
