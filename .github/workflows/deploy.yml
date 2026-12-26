@@ -67,32 +67,25 @@ jobs:
 
     - name: Resolve CloudFront distribution ID
       id: resolve-cf
-      continue-on-error: true
       run: |
         DISTRIBUTION_ID=$(aws cloudfront list-distributions \
-          --query "DistributionList.Items[?contains(Aliases.Items, '$CLOUDFRONT_ALIAS')].Id" \
+          --query "DistributionList.Items[?Aliases.Items && contains(Aliases.Items, '$CLOUDFRONT_ALIAS')].Id" \
           --output text)
-        if [ -z "$DISTRIBUTION_ID" ]; then
-          echo "⚠️ No CloudFront distribution found for alias: $CLOUDFRONT_ALIAS"
-          echo "distribution_id=" >> $GITHUB_OUTPUT
-        else
-          echo "✅ Found CloudFront distribution: $DISTRIBUTION_ID"
-          echo "distribution_id=$DISTRIBUTION_ID" >> $GITHUB_OUTPUT
+        if [[ ! "$DISTRIBUTION_ID" =~ ^E[A-Z0-9]+$ ]]; then
+          echo "::error::Expected one CloudFront distribution for $CLOUDFRONT_ALIAS"
+          exit 1
         fi
+        echo "distribution_id=$DISTRIBUTION_ID" >> "$GITHUB_OUTPUT"
 
     - name: Invalidate CloudFront cache
-      continue-on-error: true
       env:
         DISTRIBUTION_ID: ${{ steps.resolve-cf.outputs.distribution_id }}
       run: |
-        if [ -z "$DISTRIBUTION_ID" ]; then
-          echo "⚠️ Skipping CloudFront invalidation — no distribution ID resolved"
-          exit 0
-        fi
-        aws cloudfront create-invalidation \
-          --distribution-id $DISTRIBUTION_ID \
-          --paths "/*"
-        echo "✅ CloudFront cache invalidated for distribution: $DISTRIBUTION_ID"
+        INVALIDATION_ID=$(aws cloudfront create-invalidation \
+          --distribution-id "$DISTRIBUTION_ID" \
+          --paths '/*' --query Invalidation.Id --output text)
+        echo "Submitted CloudFront invalidation $INVALIDATION_ID for $DISTRIBUTION_ID"
+        echo "CloudFront invalidation submitted for $CLOUDFRONT_ALIAS ($INVALIDATION_ID)" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Write deployment summary
       env:
