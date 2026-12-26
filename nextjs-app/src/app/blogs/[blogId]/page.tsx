@@ -38,9 +38,9 @@ async function getBlog(slug: string) {
 export default async function BlogDetail({
   params,
 }: {
-  params: { blogId: string };
+  params: Promise<{ blogId: string }>;
 }) {
-  const blog = await getBlog(params.blogId);
+  const blog = await getBlog((await params).blogId);
 
   if (!blog) return notFound();
 

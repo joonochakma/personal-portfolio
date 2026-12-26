@@ -1,7 +1,6 @@
 {
   "extends": [
-    "next/core-web-vitals",
-    "wesbos/typescript"
+    "next/core-web-vitals"
   ],
   "parserOptions": {
     "project": "./tsconfig.json"

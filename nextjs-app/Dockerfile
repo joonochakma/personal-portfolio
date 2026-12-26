@@ -2,14 +2,14 @@
 FROM --platform=linux/amd64 public.ecr.aws/awsguru/aws-lambda-adapter:1.0.0 AS adapter
 
 # Stage 1: Install production dependencies
-FROM --platform=linux/amd64 node:18-alpine AS deps
+FROM --platform=linux/amd64 node:22-alpine AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 # Stage 2: Build the Next.js application
-FROM --platform=linux/amd64 node:18-alpine AS builder
+FROM --platform=linux/amd64 node:22-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -19,7 +19,7 @@ COPY . .
 RUN npm run build
 
 # Stage 3: Production runner using standalone output
-FROM --platform=linux/amd64 node:18-alpine AS runner
+FROM --platform=linux/amd64 node:22-alpine AS runner
 WORKDIR /app
 
 # Copy Lambda Web Adapter
