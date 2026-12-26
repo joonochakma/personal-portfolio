@@ -2,14 +2,18 @@
 FROM --platform=linux/amd64 public.ecr.aws/awsguru/aws-lambda-adapter:1.0.0 AS adapter
 
 # Stage 1: Install production dependencies
-FROM --platform=linux/amd64 node:22-alpine AS deps
+FROM --platform=linux/amd64 node:22-alpine AS base
+# Require the Alpine BusyBox security fixes in every Node stage.
+RUN apk add --no-cache --upgrade 'busybox>=1.38.0-r13'
+
+FROM base AS deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 # Stage 2: Build the Next.js application
-FROM --platform=linux/amd64 node:22-alpine AS builder
+FROM base AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -19,7 +23,7 @@ COPY . .
 RUN npm run build
 
 # Stage 3: Production runner using standalone output
-FROM --platform=linux/amd64 node:22-alpine AS runner
+FROM base AS runner
 WORKDIR /app
 
 # Copy Lambda Web Adapter
