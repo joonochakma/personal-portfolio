@@ -8,6 +8,9 @@ on:
   schedule:
     - cron: '0 2 * * 1'  # Weekly on Monday at 2 AM
 
+permissions:
+  contents: read
+
 jobs:
   sast:
     name: Static Security Analysis
@@ -16,49 +19,42 @@ jobs:
       security-events: write
       actions: read
       contents: read
-    
+
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        node-version: '22'
-        cache: 'npm'
-        cache-dependency-path: nextjs-app/package-lock.json
+        persist-credentials: false
 
-    - name: Install dependencies
-      run: npm ci
-      working-directory: nextjs-app
+    - name: Install Semgrep
+      run: python3 -m pip install semgrep
 
-    # Semgrep SAST
     - name: Run Semgrep
       run: |
-        pip install semgrep
+        set +e
         semgrep scan \
           --config p/security-audit \
           --config p/secrets \
           --config p/owasp-top-ten \
           --config p/javascript \
           --config p/typescript \
-          --sarif --output semgrep.sarif \
-          nextjs-app/ || true
+          --error --strict --sarif --output semgrep.sarif \
+          nextjs-app/
+        scan_rc=$?
+        set -e
+        {
+          echo "## Semgrep security scan"
+          if [ "$scan_rc" -gt 1 ] || ! jq -e '.runs | type == "array" and length > 0' semgrep.sarif >/dev/null; then
+            echo "Scanner execution failed (exit $scan_rc); no clean result can be inferred."
+            exit 1
+          fi
+          if [ "$scan_rc" -eq 1 ]; then
+            echo "Security findings detected; review the SARIF report."
+            exit 1
+          fi
+          echo "Scan completed with no blocking findings."
+        } >> "$GITHUB_STEP_SUMMARY"
 
-    # CVE scanning with npm audit
-    - name: CVE Scan - npm audit
-      run: |
-        echo "## CVE Vulnerability Report" >> $GITHUB_STEP_SUMMARY
-        npm audit --audit-level=moderate --json > audit-results.json || true
-        if [ -s audit-results.json ]; then
-          echo "### Found vulnerabilities:" >> $GITHUB_STEP_SUMMARY
-          npm audit --audit-level=moderate >> $GITHUB_STEP_SUMMARY || true
-        else
-          echo "✅ No CVE vulnerabilities found" >> $GITHUB_STEP_SUMMARY
-        fi
-      working-directory: nextjs-app
-
-    # Upload SARIF results to GitHub Security tab
     - name: Upload SARIF file
       uses: github/codeql-action/upload-sarif@v4
       with:
@@ -66,100 +62,150 @@ jobs:
       if: always() && hashFiles('semgrep.sarif') != ''
 
   dast:
-    name: Dynamic Security Testing
+    name: Dynamic Security Testing (${{ matrix.scan }})
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
-    
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        scan: [baseline, full]
+
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
-    # OWASP ZAP Baseline Scan
     - name: OWASP ZAP Baseline Scan
-      uses: zaproxy/action-baseline@v0.12.0
+      if: matrix.scan == 'baseline'
+      uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
       with:
         target: 'https://joono.work'
         cmd_options: '-a -j -l WARN'
-        allow_issue_writing: false
-      continue-on-error: true
+        allow_issue_writing: 'false'
+        fail_action: 'false'
+        artifact_name: zap-baseline-${{ github.run_attempt }}
 
-    # OWASP ZAP Full Scan (more comprehensive)
     - name: OWASP ZAP Full Scan
-      uses: zaproxy/action-full-scan@v0.10.0
+      if: matrix.scan == 'full'
+      uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
       with:
         target: 'https://joono.work'
         cmd_options: '-a -j -l WARN'
-        allow_issue_writing: false
-      continue-on-error: true
+        allow_issue_writing: 'false'
+        fail_action: 'false'
+        artifact_name: zap-full-${{ github.run_attempt }}
 
-    # SSL/TLS Security Check
+    - name: Validate ZAP report and summarize findings
+      run: |
+        {
+          echo "## OWASP ZAP ${{ matrix.scan }} results"
+          if ! jq -e '.site | type == "array" and length > 0 and all(.[]; (.alerts | type) == "array")' report_json.json >/dev/null; then
+            echo "Scan execution failed: missing or malformed report."
+            exit 1
+          fi
+          alerts=$(jq '[.site[].alerts[]] | length' report_json.json)
+          serious=$(jq '[.site[].alerts[] | select((.riskcode | tonumber) >= 2)] | length' report_json.json)
+          echo "Alerts: $alerts; medium/high alerts: $serious."
+          if [ "$alerts" -gt 0 ]; then
+            echo "Findings reported; review the named ZAP artifact. Findings are advisory, not a scan execution error."
+            echo "::warning::ZAP reported $alerts alerts ($serious medium/high)" >&2
+          else
+            echo "No alerts reported."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+  tls:
+    name: SSL/TLS Security Check
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
     - name: SSL Security Check
       run: |
-        echo "## SSL/TLS Security Report" >> $GITHUB_STEP_SUMMARY
-        echo "Testing SSL configuration for joono.work..." >> $GITHUB_STEP_SUMMARY
-        
-        # Test SSL with OpenSSL
+        set -o pipefail
+        echo "## SSL/TLS Security Report" >> "$GITHUB_STEP_SUMMARY"
         echo | openssl s_client -servername joono.work -connect joono.work:443 2>/dev/null | \
-        openssl x509 -noout -dates -subject -issuer >> ssl-report.txt
-        
-        echo "### Certificate Details:" >> $GITHUB_STEP_SUMMARY
-        cat ssl-report.txt >> $GITHUB_STEP_SUMMARY
+          openssl x509 -noout -dates -subject -issuer >> "$GITHUB_STEP_SUMMARY"
 
   cve-monitoring:
     name: CVE Database Check
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
 
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
 
-    # Check for known CVEs in dependencies
     - name: CVE Database Scan
+      working-directory: nextjs-app
       run: |
-        echo "## CVE Database Scan Results" >> $GITHUB_STEP_SUMMARY
-        
-        # Install audit-ci for better CVE reporting
-        npm install -g audit-ci
-        
-        cd nextjs-app
-        
-        # Run audit-ci with moderate threshold
-        audit-ci --moderate --report-type summary || {
-          echo "⚠️ CVE vulnerabilities found in dependencies" >> $GITHUB_STEP_SUMMARY
-          echo "Run 'npm audit fix' to resolve fixable issues" >> $GITHUB_STEP_SUMMARY
+        set +e
+        npm audit --package-lock-only --audit-level=moderate --json > audit-results.json
+        audit_rc=$?
+        set -e
+
+        node - "$audit_rc" <<'NODE'
+        const fs = require('node:fs');
+        const write = (message) => fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, message + '\n');
+        write('## Dependency vulnerability report');
+        let report;
+        try {
+          report = JSON.parse(fs.readFileSync('audit-results.json', 'utf8'));
+        } catch (error) {
+          write('Scanner execution failed: missing or invalid audit JSON.');
+          process.exit(1);
         }
-        
-        # Generate detailed report
-        npm audit --json > ../cve-report.json || true
-        
-        if [ -s ../cve-report.json ]; then
-          echo "### Detailed CVE Report:" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`json" >> $GITHUB_STEP_SUMMARY
-          head -50 ../cve-report.json >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-        fi
+        const levels = ['info', 'low', 'moderate', 'high', 'critical'];
+        const counts = report?.metadata?.vulnerabilities;
+        const rc = Number(process.argv[2]);
+        if (report?.error || !counts || !report.vulnerabilities || typeof report.vulnerabilities !== 'object' || !levels.every(level =>
+          Number.isSafeInteger(counts[level]) && counts[level] >= 0) || ![0, 1].includes(rc)) {
+          write('Scanner execution failed: npm audit did not return a valid vulnerability report.');
+          process.exit(1);
+        }
+        for (const level of levels) {
+          write('- ' + level + ': ' + counts[level]);
+        }
+        const blocking = counts.moderate + counts.high + counts.critical;
+        if (blocking > 0) {
+          write('Vulnerability findings at or above the moderate threshold; review the detailed JSON in the job log.');
+          console.log(JSON.stringify(report.vulnerabilities, null, 2));
+          process.exit(1);
+        }
+        if (rc !== 0) {
+          write('Scanner execution failed: unexpected audit exit status.');
+          process.exit(1);
+        }
+        write('No vulnerabilities at or above the moderate threshold.');
+        NODE
 
   security-summary:
     name: Security Summary
     runs-on: ubuntu-latest
-    needs: [sast, dast, cve-monitoring]
+    needs: [sast, dast, tls, cve-monitoring]
     if: always()
-    
+
     steps:
     - name: Generate Security Report
       run: |
-        echo "# 🔒 Security Scan Summary" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "| Scan Type | Status | Details |" >> $GITHUB_STEP_SUMMARY
-        echo "|-----------|--------|---------|" >> $GITHUB_STEP_SUMMARY
-        echo "| SAST (Semgrep) | ${{ needs.sast.result }} | Static code analysis |" >> $GITHUB_STEP_SUMMARY
-        echo "| DAST (OWASP ZAP) | ${{ needs.dast.result }} | Dynamic web app testing |" >> $GITHUB_STEP_SUMMARY
-        echo "| CVE Monitoring | ${{ needs.cve-monitoring.result }} | Dependency vulnerability check |" >> $GITHUB_STEP_SUMMARY
-        echo "" >> $GITHUB_STEP_SUMMARY
-        echo "**Scan Date:** $(date)" >> $GITHUB_STEP_SUMMARY
-        echo "**Target:** https://joono.work" >> $GITHUB_STEP_SUMMARY
+        {
+          echo "# Security Scan Summary"
+          echo ""
+          echo "| Scan Type | Job status | Details |"
+          echo "|-----------|------------|---------|"
+          echo "| SAST (Semgrep) | ${{ needs.sast.result }} | Findings or execution failures fail the job |"
+          echo "| DAST (OWASP ZAP) | ${{ needs.dast.result }} | Findings are advisory; see per-scan summaries and artifacts |"
+          echo "| TLS certificate | ${{ needs.tls.result }} | Certificate dates, subject, issuer |"
+          echo "| CVE Monitoring | ${{ needs.cve-monitoring.result }} | Moderate/high/critical findings or execution failures fail the job |"
+          echo ""
+          echo "A skipped main-only DAST or TLS job is not a clean scan."
+          echo "**Scan Date:** $(date)"
+        } >> "$GITHUB_STEP_SUMMARY"

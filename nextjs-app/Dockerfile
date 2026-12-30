@@ -27,7 +27,7 @@ FROM base AS runner
 WORKDIR /app
 
 # Copy Lambda Web Adapter
-COPY --from=adapter /lambda-adapter /opt/extensions/lambda-adapter
+COPY --from=adapter --chmod=0555 /lambda-adapter /opt/extensions/lambda-adapter
 
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -41,6 +41,12 @@ COPY --from=builder /app/.next/static ./.next/static
 
 # Copy public assets
 COPY --from=builder /app/public ./public
+
+# Keep the deployed application root-owned/readable, with only the
+# Next.js runtime cache writable by the standard node image user.
+RUN mkdir -p .next/cache && chown -R node:node .next/cache && chmod 0755 .next/cache
+
+USER node
 
 EXPOSE 3000
 

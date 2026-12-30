@@ -1,0 +1,70 @@
+name: Container Runtime Safety
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'nextjs-app/Dockerfile'
+      - '.github/workflows/container-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  container-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Build local container image (no push)
+      run: |
+        docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load \
+          --tag personal-portfolio-ci:${{ github.sha }} ./nextjs-app
+
+    - name: Verify non-root runtime and start server without external network
+      run: |
+        docker run --rm --network none -e HOSTNAME=0.0.0.0 --entrypoint sh \
+          personal-portfolio-ci:${{ github.sha }} -eu -c '
+            test "$(id -u)" -ne 0
+            test -r /app/server.js
+            test ! -w /app/server.js
+            test -r /app/.next/BUILD_ID
+            test -w /app/.next/cache
+            test -x /opt/extensions/lambda-adapter
+            node -e "require.resolve(\"next/package.json\")"
+            node server.js > /tmp/next-start.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            if ! node -e "
+              const net = require(\"node:net\");
+              let attempts = 0;
+              function check() {
+                const s = net.createConnection(3000, \"127.0.0.1\");
+                s.once(\"connect\", () => s.end());
+                s.once(\"error\", () => {
+                  if (++attempts >= 30) process.exit(1);
+                  setTimeout(check, 500);
+                });
+              }
+              check();
+            "; then
+              cat /tmp/next-start.log
+              exit 1
+            fi
+          '
+
+    - name: Check application and extension for a separate arbitrary non-root UID
+      run: |
+        docker run --rm --network none --user 12345:12345 --entrypoint sh \
+          personal-portfolio-ci:${{ github.sha }} -eu -c '
+            test "$(id -u)" = 12345
+            test -r /app/server.js
+            test ! -w /app/server.js
+            test -r /app/.next/BUILD_ID
+            test -x /opt/extensions/lambda-adapter
+            node -e "require.resolve(\"next/package.json\")"
+          '
